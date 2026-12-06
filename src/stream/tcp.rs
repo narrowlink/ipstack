@@ -1073,8 +1073,8 @@ async fn tcp_main_logic_loop(
                 }
                 if flags.contains(TcpFlags::ACK) && tcb.inflight_fin_seq().is_some() && incoming_ack == tcb.get_seq() {
                     tcb.clear_inflight_fin();
-                    tcb.change_state(TcpState::TimeWait);
                     tcb.restart_time_wait(config.two_msl)?;
+                    tcb.change_state(TcpState::TimeWait);
                     tokio::spawn(task_wait_to_close(
                         tcb_clone.clone(),
                         exit_notifier.clone(),
@@ -1141,8 +1141,8 @@ async fn tcp_main_logic_loop(
                     if tcb.get_state() == TcpState::FinWait1 {
                         tcb.change_state(TcpState::Closing);
                     } else {
-                        tcb.change_state(TcpState::TimeWait);
                         tcb.restart_time_wait(config.two_msl)?;
+                        tcb.change_state(TcpState::TimeWait);
                         tokio::spawn(task_wait_to_close(
                             tcb_clone.clone(),
                             exit_notifier.clone(),
