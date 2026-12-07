@@ -722,6 +722,7 @@ async fn tcp_main_logic_loop(
             if tcb.get_state() != TcpState::TimeWait {
                 return;
             }
+            // A retransmitted FIN may have restarted the deadline while we slept on the old one.
             if let Some(next_deadline) = tcb.time_wait_deadline()
                 && next_deadline > tokio::time::Instant::now()
             {
@@ -1072,8 +1073,8 @@ async fn tcp_main_logic_loop(
                 }
                 if flags.contains(TcpFlags::ACK) && tcb.inflight_fin_seq().is_some() && incoming_ack == tcb.get_seq() {
                     tcb.clear_inflight_fin();
+                    tcb.restart_time_wait(config.two_msl)?;
                     tcb.change_state(TcpState::TimeWait);
-                    tcb.restart_time_wait(config.two_msl);
                     tokio::spawn(task_wait_to_close(
                         tcb_clone.clone(),
                         exit_notifier.clone(),
@@ -1140,8 +1141,8 @@ async fn tcp_main_logic_loop(
                     if tcb.get_state() == TcpState::FinWait1 {
                         tcb.change_state(TcpState::Closing);
                     } else {
+                        tcb.restart_time_wait(config.two_msl)?;
                         tcb.change_state(TcpState::TimeWait);
-                        tcb.restart_time_wait(config.two_msl);
                         tokio::spawn(task_wait_to_close(
                             tcb_clone.clone(),
                             exit_notifier.clone(),
@@ -1158,11 +1159,13 @@ async fn tcp_main_logic_loop(
             }
             TcpState::TimeWait if flags.contains(TcpFlags::ACK | TcpFlags::FIN) => {
                 write_packet_to_device(&up_packet_sender, network_tuple, &tcb, None, TcpFlags::ACK, None, None)?;
-                tcb.restart_time_wait(config.two_msl);
+                tcb.restart_time_wait(config.two_msl)?;
                 // wait to timeout, can't call `tcb.change_state(TcpState::Closed);` to change state here
                 // now we need to wait for the timeout to reach...
             }
-            _ => {}
+            _ => {
+                log::trace!("{network_tuple} {state:?}: ignoring {pkt_type:?} packet with flags {flags:?}");
+            }
         } // end of match state
 
         let prev_send_window = tcb.get_send_window();

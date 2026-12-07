@@ -662,8 +662,12 @@ impl Tcb {
         self.inflight_fin = None;
     }
 
-    pub(crate) fn restart_time_wait(&mut self, two_msl: Duration) {
-        self.time_wait_deadline = tokio::time::Instant::now().checked_add(two_msl);
+    pub(crate) fn restart_time_wait(&mut self, two_msl: Duration) -> std::io::Result<()> {
+        let Some(deadline) = tokio::time::Instant::now().checked_add(two_msl) else {
+            return Err(std::io::Error::other(format!("time wait deadline overflow, two_msl: {two_msl:?}")));
+        };
+        self.time_wait_deadline = Some(deadline);
+        Ok(())
     }
 
     pub(crate) fn time_wait_deadline(&self) -> Option<tokio::time::Instant> {
@@ -954,6 +958,18 @@ mod tests {
             RTO,
             MAX_RETRANSMIT_COUNT,
         )
+    }
+
+    #[test]
+    fn restart_time_wait_returns_error_on_deadline_overflow() {
+        let mut tcb = default_tcb(SeqNum(1000));
+        let existing_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        tcb.time_wait_deadline = Some(existing_deadline);
+
+        let error = tcb.restart_time_wait(Duration::MAX).unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::Other);
+        assert_eq!(tcb.time_wait_deadline(), Some(existing_deadline));
     }
 
     // --- In-flight packet & queue tests ---
