@@ -1,8 +1,12 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_else(|_| "unknown".to_string());
 
-    if target_os == "windows" && std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some() {
+    if target_os == "windows" {
+        let manifest_dir = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").ok_or("CARGO_MANIFEST_DIR")?);
         let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR")?);
+        if !should_stage_wintun_dll(&manifest_dir, &out_dir) {
+            return Ok(());
+        }
         let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".to_string());
 
         let Ok(cargo_target_dir) = extract_matching_parent_dir(&out_dir, &profile) else {
@@ -28,6 +32,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         file.set_modified(std::time::SystemTime::now())?;
     }
     Ok(())
+}
+
+/// Cargo only sets `CARGO_PRIMARY_PACKAGE` for `rustc`, not build scripts.
+/// Detect local primary-package builds by checking whether `OUT_DIR` resides
+/// inside `CARGO_MANIFEST_DIR` (falling back to `CARGO_PRIMARY_PACKAGE` if set).
+fn should_stage_wintun_dll(manifest_dir: &std::path::Path, out_dir: &std::path::Path) -> bool {
+    if std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some() {
+        return true;
+    }
+    match (std::fs::canonicalize(manifest_dir), std::fs::canonicalize(out_dir)) {
+        (Ok(manifest_dir), Ok(out_dir)) => out_dir.starts_with(manifest_dir),
+        _ => out_dir.starts_with(manifest_dir),
+    }
 }
 
 fn extract_matching_parent_dir<P: AsRef<std::path::Path>>(path: P, match_name: &str) -> std::io::Result<std::path::PathBuf> {
@@ -56,7 +73,8 @@ fn get_wintun_bin_relative_path() -> Result<std::path::PathBuf, Box<dyn std::err
 }
 
 fn get_crate_dir(crate_name: &str) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
-    let output = std::process::Command::new("cargo")
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let output = std::process::Command::new(cargo)
         .arg("metadata")
         .arg("--format-version=1")
         .output()?;
