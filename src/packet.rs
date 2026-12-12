@@ -85,8 +85,8 @@ fn is_tcp_checksum_valid(ip: &IpHeader, tcp_slice: &[u8]) -> Result<bool, ParseE
             Sum16BitWords::new()
                 .add_16bytes(ip.source)
                 .add_16bytes(ip.destination)
-                .add_2bytes([0, ip_number::TCP.0])
                 .add_4bytes(len.to_be_bytes())
+                .add_4bytes([0, 0, 0, ip_number::TCP.0])
         }
     };
     Ok(pseudo_sum.add_slice(tcp_slice).ones_complement() == 0)
