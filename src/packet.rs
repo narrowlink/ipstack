@@ -1,6 +1,6 @@
 use crate::error::IpStackError;
 use bitflags::bitflags;
-use etherparse::{Ipv4Header, Ipv6Header, NetSlice, SlicedPacket, TcpHeader, UdpHeader};
+use etherparse::{Ipv4Header, Ipv6Header, NetSlice, SlicedPacket, TcpHeader, UdpHeader, checksum::Sum16BitWords, ip_number};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 #[derive(Eq, Hash, PartialEq, Debug, Clone, Copy)]
@@ -62,6 +62,36 @@ pub(crate) enum ParseError {
     Other(IpStackError),
 }
 
+#[inline]
+fn is_ipv4_header_checksum_valid(header_slice: &[u8]) -> bool {
+    // RFC 1071: summing all header octets including the checksum field
+    // yields 0xFFFF (-0) for both +0 (0x0000) and -0 (0xFFFF) checksums.
+    Sum16BitWords::new().add_slice(header_slice).ones_complement() == 0
+}
+
+#[inline]
+fn is_tcp_checksum_valid(ip: &IpHeader, tcp_slice: &[u8]) -> Result<bool, ParseError> {
+    let pseudo_sum = match ip {
+        IpHeader::Ipv4(ip) => {
+            let len = u16::try_from(tcp_slice.len()).map_err(|_| ParseError::Other(IpStackError::InvalidTcpPacket))?;
+            Sum16BitWords::new()
+                .add_4bytes(ip.source)
+                .add_4bytes(ip.destination)
+                .add_2bytes([0, ip_number::TCP.0])
+                .add_2bytes(len.to_be_bytes())
+        }
+        IpHeader::Ipv6(ip) => {
+            let len = u32::try_from(tcp_slice.len()).map_err(|_| ParseError::Other(IpStackError::InvalidTcpPacket))?;
+            Sum16BitWords::new()
+                .add_16bytes(ip.source)
+                .add_16bytes(ip.destination)
+                .add_2bytes([0, ip_number::TCP.0])
+                .add_4bytes(len.to_be_bytes())
+        }
+    };
+    Ok(pseudo_sum.add_slice(tcp_slice).ones_complement() == 0)
+}
+
 impl NetworkPacket {
     pub fn parse(buf: &[u8]) -> Result<Self, IpStackError> {
         Self::parse_checked(buf).map_err(|e| match e {
@@ -75,26 +105,17 @@ impl NetworkPacket {
 
         let (ip, ip_payload) = match ip {
             NetSlice::Ipv4(ip) => {
-                let header = ip.header().to_header();
-                if header.header_checksum != header.calc_header_checksum() {
+                if !is_ipv4_header_checksum_valid(ip.header().slice()) {
                     return Err(ParseError::InvalidChecksum(IpStackError::InvalidPacket));
                 }
-                (IpHeader::Ipv4(header), ip.payload().payload)
+                (IpHeader::Ipv4(ip.header().to_header()), ip.payload().payload)
             }
             NetSlice::Ipv6(ip) => (IpHeader::Ipv6(ip.header().to_header()), ip.payload().payload),
             NetSlice::Arp(_) => return Err(ParseError::Other(IpStackError::UnsupportedTransportProtocol)),
         };
         let (transport, payload) = match p.transport {
             Some(etherparse::TransportSlice::Tcp(h)) => {
-                let expected_checksum = match &ip {
-                    IpHeader::Ipv4(ip) => h
-                        .calc_checksum_ipv4(ip.source, ip.destination)
-                        .map_err(|e| ParseError::Other(e.into()))?,
-                    IpHeader::Ipv6(ip) => h
-                        .calc_checksum_ipv6(ip.source, ip.destination)
-                        .map_err(|e| ParseError::Other(e.into()))?,
-                };
-                if h.checksum() != expected_checksum {
+                if !is_tcp_checksum_valid(&ip, h.slice())? {
                     return Err(ParseError::InvalidChecksum(IpStackError::InvalidTcpPacket));
                 }
                 (TransportHeader::Tcp(h.to_header()), h.payload())
@@ -396,5 +417,114 @@ pub mod tests {
         let mut bad_tcp_v6 = ipv6_tcp;
         bad_tcp_v6[56] ^= 0xff;
         assert!(matches!(NetworkPacket::parse(&bad_tcp_v6), Err(IpStackError::InvalidTcpPacket)));
+    }
+
+    #[test]
+    fn parse_accepts_ffff_ones_complement_zero_checksums() {
+        // 1. IPv4 header checksum == 0x0000 / 0xFFFF.
+        let mut pkt = Vec::new();
+        etherparse::PacketBuilder::ipv4([10, 0, 0, 2], [10, 0, 0, 1], 64)
+            .tcp(40000, 80, 1000, u16::MAX)
+            .ack(2000)
+            .write(&mut pkt, &[])
+            .unwrap();
+        assert_eq!(&pkt[4..6], &[0x00, 0x00]);
+        let ip_csum = u16::from_be_bytes([pkt[10], pkt[11]]);
+        assert_ne!(ip_csum, 0);
+
+        let mut bad_ffff_ip = pkt.clone();
+        bad_ffff_ip[10..12].copy_from_slice(&[0xff, 0xff]);
+        assert!(matches!(NetworkPacket::parse(&bad_ffff_ip), Err(IpStackError::InvalidPacket)));
+
+        pkt[4..6].copy_from_slice(&ip_csum.to_be_bytes());
+        assert_eq!(
+            etherparse::Ipv4HeaderSlice::from_slice(&pkt)
+                .unwrap()
+                .to_header()
+                .calc_header_checksum(),
+            0
+        );
+        pkt[10..12].copy_from_slice(&[0x00, 0x00]);
+        assert!(NetworkPacket::parse(&pkt).is_ok());
+        pkt[10..12].copy_from_slice(&[0xff, 0xff]);
+        assert!(NetworkPacket::parse(&pkt).is_ok());
+        pkt[10..12].copy_from_slice(&[0xff, 0xfe]);
+        assert!(matches!(NetworkPacket::parse(&pkt), Err(IpStackError::InvalidPacket)));
+
+        // 2. TCP over IPv4 checksum == 0x0000 / 0xFFFF (even and odd payload lengths).
+        for payload in [&[0x00, 0x00][..], &[0x00, 0x00, 0x01][..]] {
+            let mut tcp_v4 = Vec::new();
+            etherparse::PacketBuilder::ipv4([10, 0, 0, 2], [10, 0, 0, 1], 64)
+                .tcp(40000, 80, 1000, u16::MAX)
+                .ack(2000)
+                .write(&mut tcp_v4, payload)
+                .unwrap();
+            let tcp_csum = u16::from_be_bytes([tcp_v4[36], tcp_v4[37]]);
+            assert_ne!(tcp_csum, 0);
+
+            let mut bad_ffff_tcp = tcp_v4.clone();
+            bad_ffff_tcp[36..38].copy_from_slice(&[0xff, 0xff]);
+            assert!(matches!(NetworkPacket::parse(&bad_ffff_tcp), Err(IpStackError::InvalidTcpPacket)));
+
+            tcp_v4[40..42].copy_from_slice(&tcp_csum.to_be_bytes());
+            {
+                let sliced = SlicedPacket::from_ip(&tcp_v4).unwrap();
+                let (Some(NetSlice::Ipv4(ip_s)), Some(etherparse::TransportSlice::Tcp(tcp_s))) = (sliced.net, sliced.transport) else {
+                    panic!("expected ipv4/tcp packet");
+                };
+                assert_eq!(
+                    tcp_s
+                        .calc_checksum_ipv4(ip_s.header().source(), ip_s.header().destination())
+                        .unwrap(),
+                    0
+                );
+            }
+
+            tcp_v4[36..38].copy_from_slice(&[0x00, 0x00]);
+            assert!(NetworkPacket::parse(&tcp_v4).is_ok());
+            tcp_v4[36..38].copy_from_slice(&[0xff, 0xff]);
+            assert!(NetworkPacket::parse(&tcp_v4).is_ok());
+            tcp_v4[36..38].copy_from_slice(&[0xff, 0xfe]);
+            assert!(matches!(NetworkPacket::parse(&tcp_v4), Err(IpStackError::InvalidTcpPacket)));
+        }
+
+        // 3. TCP over IPv6 checksum == 0x0000 / 0xFFFF.
+        let mut tcp_v6 = Vec::new();
+        etherparse::PacketBuilder::ipv6(
+            [0x20, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+            [0x20, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            64,
+        )
+        .tcp(40000, 80, 1000, u16::MAX)
+        .ack(2000)
+        .write(&mut tcp_v6, &[0x00, 0x00])
+        .unwrap();
+        let tcp6_csum = u16::from_be_bytes([tcp_v6[56], tcp_v6[57]]);
+        assert_ne!(tcp6_csum, 0);
+
+        let mut bad_ffff_tcp6 = tcp_v6.clone();
+        bad_ffff_tcp6[56..58].copy_from_slice(&[0xff, 0xff]);
+        assert!(matches!(NetworkPacket::parse(&bad_ffff_tcp6), Err(IpStackError::InvalidTcpPacket)));
+
+        tcp_v6[60..62].copy_from_slice(&tcp6_csum.to_be_bytes());
+        {
+            let sliced = SlicedPacket::from_ip(&tcp_v6).unwrap();
+            let (Some(NetSlice::Ipv6(ip6_s)), Some(etherparse::TransportSlice::Tcp(tcp6_s))) = (sliced.net, sliced.transport) else {
+                panic!("expected ipv6/tcp packet");
+            };
+            assert_eq!(
+                tcp6_s
+                    .calc_checksum_ipv6(ip6_s.header().source(), ip6_s.header().destination())
+                    .unwrap(),
+                0
+            );
+        }
+
+        tcp_v6[56..58].copy_from_slice(&[0x00, 0x00]);
+        assert!(NetworkPacket::parse(&tcp_v6).is_ok());
+        tcp_v6[56..58].copy_from_slice(&[0xff, 0xff]);
+        assert!(NetworkPacket::parse(&tcp_v6).is_ok());
+        tcp_v6[56..58].copy_from_slice(&[0xff, 0xfe]);
+        assert!(matches!(NetworkPacket::parse(&tcp_v6), Err(IpStackError::InvalidTcpPacket)));
     }
 }
